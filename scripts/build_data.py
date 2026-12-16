@@ -2,6 +2,7 @@
 """S&P 500 / NASDAQ-100 / Russell 2000 구성종목 수익률 Top/Bottom 20 데이터 생성기.
 
 출력: docs/data.json  (docs/index.html 대시보드가 읽음)
+      인버스 ETF 탭용 수익률·순자산도 같은 파일의 "inverse" 항목에 기록 (분류 목록: docs/inverse_catalog.json)
 
 데이터 소스
   - S&P 500 구성종목   : Wikipedia "List of S&P 500 companies" (실패 시 GitHub datasets CSV)
@@ -32,6 +33,8 @@ MIN_COVERAGE = 0.90          # 지수별 가격 수집률이 이보다 낮으면
 CHUNK = 150
 SETTLE_ET = dt.time(17, 0)   # 뉴욕 시각 이 이전의 당일 봉은 미확정으로 간주
 OUT = Path(__file__).resolve().parent.parent / "docs" / "data.json"
+INV_CATALOG = OUT.parent / "inverse_catalog.json"   # 인버스 ETF 분류 목록(화면과 공용)
+AUM_BUDGET_SEC = 240         # 순자산 조회에 쓰는 최대 시간(초과분은 이전 값 유지)
 
 HEADERS = {
     "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) "
@@ -323,6 +326,71 @@ def build_index(meta: pd.DataFrame, rets: pd.DataFrame, last: pd.Series) -> dict
             "missing": missing, "stats": stats, "top": top, "bottom": bottom}
 
 
+# ---------------------------------------------------------------- 인버스 ETF
+def load_inverse_catalog() -> list[dict]:
+    """docs/inverse_catalog.json의 상품 목록. 없거나 깨져 있으면 빈 목록(본 집계에는 영향 없음)."""
+    try:
+        items = json.loads(INV_CATALOG.read_text(encoding="utf-8"))["items"]
+        return [i for i in items if i.get("t")]
+    except Exception as e:  # noqa: BLE001
+        log(f"  [경고] 인버스 목록을 읽지 못함 → 인버스 탭 데이터 생략 ({e})")
+        return []
+
+
+def _total_assets(symbol: str) -> float | None:
+    """Yahoo 기준 순자산(달러). 실패 시 None."""
+    try:
+        import yfinance as yf
+        info = yf.Ticker(symbol).info or {}
+        v = info.get("totalAssets") or info.get("netAssets")
+        v = float(v) if v is not None else None
+        return v if v and v > 0 else None
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def fetch_aum(symbols: list[str]) -> dict[str, float]:
+    """순자산(백만 달러). 일부·전부 실패해도 예외를 내지 않는다."""
+    from concurrent.futures import ThreadPoolExecutor, wait
+    out: dict[str, float] = {}
+    if not symbols:
+        return out
+    ex = ThreadPoolExecutor(max_workers=4)
+    futs = {ex.submit(_total_assets, s): s for s in symbols}
+    done, pending = wait(futs, timeout=AUM_BUDGET_SEC)
+    for f in done:
+        v = f.result()
+        if v:
+            out[futs[f]] = round(v / 1e6, 2)
+    for f in pending:
+        f.cancel()
+    ex.shutdown(wait=False, cancel_futures=True)
+    return out
+
+
+def build_inverse(items: list[dict], rets: pd.DataFrame, last: pd.Series, asof: str,
+                  aum: dict[str, float], prev: dict | None) -> dict:
+    """인버스 ETF별 종가·기간 수익률·순자산. 순자산은 새 값 → 직전 data.json 값 순으로 사용."""
+    prev_rows = (prev or {}).get("rows", {}) if isinstance(prev, dict) else {}
+    rows: dict[str, dict] = {}
+    priced = 0
+    for it in items:
+        t, y = it["t"], yahoo_symbol(it["t"])
+        row: dict = {}
+        if y in rets.index and pd.notna(last.get(y)):
+            row["c"] = round(float(last[y]), 2)
+            row["r"] = {k: (round(float(rets.at[y, k]), 2) if pd.notna(rets.at[y, k]) else None)
+                        for k, _lb, _off in PERIODS}
+            priced += 1
+        if y in aum:
+            row["a"], row["ad"] = aum[y], asof
+        elif isinstance(prev_rows.get(t), dict) and prev_rows[t].get("a"):
+            row["a"], row["ad"] = prev_rows[t]["a"], prev_rows[t].get("ad")
+        if row:
+            rows[t] = row
+    return {"count": len(items), "priced": priced, "aum_live": len(aum), "rows": rows}
+
+
 def latest_settled_date() -> str | None:
     """SPY 일봉으로 확정된 최근 거래일(YYYY-MM-DD)을 확인. 실패 시 None."""
     try:
@@ -350,8 +418,12 @@ def already_current() -> bool:
     if os.environ.get("FORCE"):
         return False
     try:
-        have = json.loads(OUT.read_text(encoding="utf-8")).get("asof")
+        stored = json.loads(OUT.read_text(encoding="utf-8"))
+        have = stored.get("asof")
     except Exception:  # noqa: BLE001
+        return False
+    if INV_CATALOG.exists() and "inverse" not in stored:
+        log("[확인] 인버스 탭 데이터가 아직 없음 → 수집 진행")
         return False
     latest = latest_settled_date()
     log(f"[확인] 저장된 기준일 {have} / 확정된 최근 거래일 {latest}")
@@ -374,9 +446,23 @@ def main() -> int:
         metas[key], sources[key] = fn()
         log(f"  {len(metas[key])}종목")
 
-    symbols = sorted(set().union(*(m["yahoo"] for m in metas.values())))
+    inv_items = load_inverse_catalog()
+    inv_syms = sorted({yahoo_symbol(i["t"]) for i in inv_items})
+    log(f"[인버스] 분류 목록 {len(inv_items)}종목")
+
+    index_syms = set().union(*(m["yahoo"] for m in metas.values()))
+    symbols = sorted(index_syms | set(inv_syms))
     log(f"[가격] 총 {len(symbols)}종목 다운로드")
-    prices = settle_asof(fill_pending_close(download_prices(symbols)))
+    prices = download_prices(symbols)
+    inv_only = [c for c in prices.columns if c not in index_syms]
+    core = settle_asof(fill_pending_close(prices.drop(columns=inv_only)))   # 기준일은 지수 구성종목으로만 판정
+    extra = prices[inv_only].reindex(core.index)
+    if inv_only and _settled_today() == core.index[-1].date():              # 당일 종가가 빈 인버스 종목 보완
+        for sym in [c for c in inv_only if pd.isna(extra.at[core.index[-1], c])]:
+            res = _pending_close(sym)
+            if res and res[0] == core.index[-1].date():
+                extra.at[core.index[-1], sym] = res[1]
+    prices = pd.concat([core, extra], axis=1)
     rets, bases, last = compute_returns(prices)
     asof = prices.index[-1].strftime("%Y-%m-%d")
 
@@ -393,6 +479,21 @@ def main() -> int:
         log(f"[실패] 가격 수집률 {MIN_COVERAGE:.0%} 미만: {failed} → data.json 갱신하지 않음")
         return 1
 
+    inverse = None
+    if inv_items:
+        try:
+            prev = json.loads(OUT.read_text(encoding="utf-8")).get("inverse")
+        except Exception:  # noqa: BLE001
+            prev = None
+        try:
+            log(f"[인버스] 순자산 조회 {len(inv_syms)}종목")
+            aum = fetch_aum(inv_syms)
+            inverse = build_inverse(inv_items, rets, last, asof, aum, prev)
+            log(f"[결과] 인버스 ETF: 가격 {inverse['priced']}/{inverse['count']} · 순자산 신규 {inverse['aum_live']}")
+        except Exception as e:  # noqa: BLE001
+            log(f"  [경고] 인버스 집계 실패 → 이전 값 유지 ({e})")
+            inverse = prev
+
     payload = {
         "asof": asof,
         "generated_utc": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
@@ -400,6 +501,8 @@ def main() -> int:
         "periods": [{"key": k, "label": lb, "base": bases[k]} for k, lb, _ in PERIODS],
         "indices": indices,
     }
+    if inverse:
+        payload["inverse"] = inverse
     OUT.parent.mkdir(parents=True, exist_ok=True)
     OUT.write_text(json.dumps(payload, ensure_ascii=False, separators=(",", ":"), allow_nan=False),
                    encoding="utf-8")
