@@ -57,3 +57,11 @@ cd docs && python -m http.server 8000   # http://localhost:8000
 
 - Top/Bottom 개수: `scripts/build_data.py`의 `TOP_N`
 - 실행 시각: `.github/workflows/update.yml`의 `cron` (UTC 기준)
+
+## 인버스 ETF 탭
+
+- 화면의 `인버스 ETF` 탭은 미국 상장 인버스 ETF·ETN을 지수 / 변동성 / 원자재 / 섹터 / 종목 / 기타(채권·암호화폐·통화)로 나누고, 각 분류를 1x·2x·3x 열로 표시한다.
+- 분류 목록: `docs/inverse_catalog.json` (상품 추가·삭제·분류 변경은 이 파일만 수정). `b`는 열(1·2·3), `lx`는 실제 목표 배수 표기, `a`는 순자산 스냅샷(백만 달러).
+- 종가·기간 수익률·순자산은 워크플로 실행 시 Yahoo Finance에서 받아 `docs/data.json`의 `inverse` 항목에 기록한다. 순자산 조회가 실패한 상품은 직전 값 또는 스냅샷을 유지한다.
+- 인버스 종목의 수집 실패는 지수 집계(수집률 판정·기준일)에 영향을 주지 않는다.
+
